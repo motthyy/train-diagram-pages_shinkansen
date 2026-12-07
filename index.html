@@ -983,6 +983,10 @@ function loadLine(group, key, { keepView = false } = {}) {
     trains = normalizeMidnightCrossing(ld.trains);
   }
 
+  // 追い越し補正（描画用の点を別に持たせ、元の停車データは変えない）
+  const corr = computeOvertakeCorrection(trains, ld.stations);
+  trains = trains.map((t, i) => corr.stops[i] ? { ...t, drawStops: corr.stops[i] } : t);
+
   currentLine    = {
     lineName:  ld.lineName,
     stations:  ld.stations,
@@ -1027,7 +1031,174 @@ function loadLine(group, key, { keepView = false } = {}) {
 // ============================================================
 // ユーティリティ
 // ============================================================
+// <overtake-correction>
+// ============================================================
+// 追い越し補正
+// ------------------------------------------------------------
+// 時刻表には「止まる駅」の時刻しかないため、止まる駅どうしを直線で結ぶと、
+// 追い越し（待避中の列車を通過列車が抜く）の交点が駅からずれて描かれる。
+// そこで、列車 B が停車駅 p→q を走る間に、同じ向きの列車 A が途中駅 S で停車中で、
+//   ・p では A が先（A が p を出た／通った時刻 < B が p を出た時刻）
+//   ・q では B が先（B が q に着いた時刻 < A が q に着いた／通った時刻）
+// なら「B は S で A を追い越した」と判断し、B の線に S の通過点（補正点）を加えて、
+// A の停車中（着〜発の間）に S を通るように直す。
+// 候補駅が複数あるときは、線の曲がりがいちばん小さい駅（同じなら A の停車時間が長い駅）を選ぶ。
+// 元の stops は変えず、描画用の配列を返す（通過点は pass: true、時刻は分の数値）。
+// ============================================================
+function computeOvertakeCorrection(trains, stations) {
+  const toMin = (t) => {
+    if (t == null || t === "") return null;
+    if (typeof t === "number") return t;
+    const [h, m] = String(t).split(":").map(Number);
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+    return (h >= 30 ? h - 24 : h) * 60 + m;
+  };
+  const EDGE = 0.5;   // 停車の着・発の瞬間ちょうどは避ける（分）
+  const MIN_RUN = 0.2; // 補正後の区間に最低限残す走行時間（分）
+  const MAX_SHIFT = 10; // 直線の時刻からこれ以上ずらす必要があるものは追い越しと見なさない（分）
+
+  // 列車ごとに、駅順（si）に並んだ停車点 { si, km, a, d, gap } と向きを用意
+  const info = trains.map((train) => {
+    const pts = [];
+    for (const s of train.stops || []) {
+      const st = stations[s.si];
+      if (!st) continue;
+      const a = toMin(s.arr ?? s.t ?? s.dep);
+      const d = toMin(s.dep ?? s.t ?? s.arr);
+      if (a == null || d == null) continue;
+      pts.push({ si: s.si, km: st.km, a, d: Math.max(a, d), gap: !!s.gap, src: s });
+    }
+    let sign = 0;
+    if (pts.length >= 2) sign = Math.sign(pts.at(-1).si - pts[0].si);
+    // 向きが途中で変わる列車（データ異常）は補正の対象外
+    for (let i = 1; i < pts.length && sign !== 0; i++) {
+      if (Math.sign(pts[i].si - pts[i - 1].si) !== sign) sign = 0;
+    }
+    return { pts, sign };
+  });
+
+  // 列車 A がある駅位置 km にいた時刻（停車駅なら [着, 発]、間なら直線で補間）
+  function timesAt(inf, km) {
+    const { pts, sign } = inf;
+    if (sign === 0) return null;
+    for (let i = 0; i < pts.length; i++) {
+      if (pts[i].km === km) return [pts[i].a, pts[i].d];
+      if (i > 0) {
+        const p = pts[i - 1], q = pts[i];
+        const lo = Math.min(p.km, q.km), hi = Math.max(p.km, q.km);
+        if (km > lo && km < hi) {
+          const t = p.d + (q.a - p.d) * (km - p.km) / (q.km - p.km);
+          return [t, t];
+        }
+      }
+    }
+    return null;
+  }
+
+  // 駅ごとに「そこで停車している列車」の一覧（停車時間 > 0 のもの）
+  const dwellAt = new Map();
+  info.forEach((inf, ti) => {
+    if (inf.sign === 0) return;
+    inf.pts.forEach((pt, k) => {
+      if (k === 0 || k === inf.pts.length - 1) return; // 始発・終着は追い越しの対象外
+      if (pt.d - pt.a <= 0) return;
+      if (!dwellAt.has(pt.si)) dwellAt.set(pt.si, []);
+      dwellAt.get(pt.si).push({ ti, a: pt.a, d: pt.d });
+    });
+  });
+
+  let count = 0;
+  const result = trains.map((train, bi) => {
+    const B = info[bi];
+    if (B.sign === 0 || B.pts.length < 2) return null;
+    const out = [];
+    let changed = false;
+    for (let k = 0; k < B.pts.length; k++) {
+      const q = B.pts[k];
+      if (k > 0 && !q.gap && !B.pts[k - 1].gap) {
+        const p = B.pts[k - 1];
+        const t0 = p.d, t1 = q.a;
+        // p〜q の間の途中駅を進行方向順に調べる
+        const cands = [];
+        for (let si = p.si + B.sign; si !== q.si; si += B.sign) {
+          const list = dwellAt.get(si);
+          if (!list) continue;
+          const km = stations[si].km;
+          const tLin = t0 + (t1 - t0) * (km - p.km) / (q.km - p.km);
+          for (const w of list) {
+            if (w.ti === bi || info[w.ti].sign !== B.sign) continue;
+            if (w.d <= t0 || w.a >= t1) continue; // B が走っている間に停車していない
+            const A = info[w.ti];
+            const ap = timesAt(A, p.km), aq = timesAt(A, q.km);
+            if (!ap || !aq) continue;
+            if (!(ap[1] < t0 && t1 < aq[0])) continue; // 追い越しになっていない
+            cands.push({ ti: w.ti, si, tLin, a: w.a, d: w.d, dwell: w.d - w.a });
+          }
+        }
+        if (cands.length) {
+          // B が停車時間内に S を通れる時刻（直線の時刻を停車時間内へ寄せる）。通れなければ null
+          const fit = (tLin, lo, hi) => {
+            const mg = Math.min(EDGE, (hi - lo) / 2);
+            let t = Math.min(Math.max(tLin, lo + mg), hi - mg);
+            t = Math.min(Math.max(t, t0 + MIN_RUN), t1 - MIN_RUN);
+            return (t >= lo && t <= hi) ? t : null;
+          };
+          // 1) 追い越される列車ごとに駅を 1 つ選ぶ。
+          //    線の曲がり（直線の時刻からのずれ）がいちばん小さい駅を選び、
+          //    ずれが同じなら停車時間の長い駅を選ぶ。ずれが大きすぎるものは使わない
+          const byTrain = new Map();
+          for (const c of cands) {
+            const t = fit(c.tLin, c.a, c.d);
+            if (t == null) continue;
+            c.shift = Math.abs(t - c.tLin);
+            if (c.shift > MAX_SHIFT) continue;
+            const cur = byTrain.get(c.ti);
+            if (!cur || c.shift < cur.shift - 0.01 ||
+                (Math.abs(c.shift - cur.shift) <= 0.01 && c.dwell > cur.dwell)) byTrain.set(c.ti, c);
+          }
+          // 2) 同じ駅で 2 本以上を抜く場合は、全部の停車時間に入る時刻にする（無理なら長い停車に合わせる）
+          const bySi = new Map();
+          for (const c of byTrain.values()) {
+            const cur = bySi.get(c.si);
+            if (!cur) bySi.set(c.si, { si: c.si, tLin: c.tLin, lo: c.a, hi: c.d, a: c.a, d: c.d, dwell: c.dwell });
+            else {
+              cur.lo = Math.max(cur.lo, c.a);
+              cur.hi = Math.min(cur.hi, c.d);
+              if (c.dwell > cur.dwell) Object.assign(cur, { a: c.a, d: c.d, dwell: c.dwell });
+            }
+          }
+          // 3) 停車時間の長い駅から採用。前後関係（時刻が進行方向に増える）が崩れるものは採用しない
+          const chosen = [];
+          for (const c of [...bySi.values()].sort((x, y) => y.dwell - x.dwell)) {
+            const t = fit(c.tLin, c.lo, c.hi) ?? fit(c.tLin, c.a, c.d);
+            if (t == null || Math.abs(t - c.tLin) > MAX_SHIFT) continue;
+            const ok = chosen.every((o) => ((o.si - c.si) * B.sign > 0 ? o.t > t : o.t < t));
+            if (ok) chosen.push({ si: c.si, t, tLin: c.tLin });
+          }
+          chosen.sort((x, y) => (x.si - y.si) * B.sign);
+          for (const c of chosen) {
+            if (Math.abs(c.t - c.tLin) < 0.01) continue; // 直線のままで既に停車中に通っている
+            out.push({ si: c.si, arr: c.t, dep: c.t, pass: true });
+            changed = true;
+            count++;
+          }
+        }
+      }
+      out.push(q.src);
+    }
+    return changed ? out : null;
+  });
+  return { stops: result, count };
+}
+// </overtake-correction>
+
+// 描画用の停車点（追い越し補正を加えたもの。補正が無い列車は元の stops）
+function drawStopsOf(train) {
+  return train.drawStops || train.stops;
+}
+
 function timeToMin(t) {
+  if (typeof t === "number") return t;
   const [h, m] = t.split(":").map(Number);
   // h >= 30 は API の異常値（例: 47:56 → 本来は 23:56）を正規化する
   const normalH = h >= 30 ? h - 24 : h;
@@ -1389,7 +1560,7 @@ function drawDiagram() {
 
   for (let ti = 0; ti < currentLine.trains.length; ti++) {
     const train = currentLine.trains[ti];
-    const stops = train.stops.filter(s => currentLine.stations[s.si]);
+    const stops = drawStopsOf(train).filter(s => currentLine.stations[s.si]);
     if (stops.length < 2) continue;
 
     const color  = trainColor(train);
@@ -1635,7 +1806,7 @@ function findTrainAtPoint(px, py) {
 
   for (let ti = currentLine.trains.length - 1; ti >= 0; ti--) {
     const train = currentLine.trains[ti];
-    const stops = train.stops.filter(s => currentLine.stations[s.si]);
+    const stops = drawStopsOf(train).filter(s => currentLine.stations[s.si]);
     if (stops.length < 2) continue;
 
     const lw    = (isExpressThick(train) ? baseLineW * 2.2 : baseLineW) + HIT_THRESH;

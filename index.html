@@ -1196,7 +1196,7 @@ function computeOvertakeCorrection(trains, stations) {
 function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
   const start=stations.findIndex(s=>s.name==="東京"), end=stations.findIndex(s=>s.name==="新大阪");
   if(start<0||end<=start)return legacy;
-  const H=3, RUN=0.2, EPS=1e-6, ORDER=0.001;
+  const H=2, RUN=0.2, EPS=1e-6, ORDER=0.001;
   const toMin=t=>{if(t==null||t==="")return null;if(typeof t==="number")return Number.isFinite(t)?t:null;const [h,m]=String(t).split(":").map(Number);return Number.isFinite(h)&&Number.isFinite(m)?(h>=30?h-24:h)*60+m:null;};
   const nodes=[], edges=[], rev=[], infos=[], skipped=new Set();
   function node(t,lo=t,hi=t){const id=nodes.length;nodes.push({t,lo,hi});edges.push([]);rev.push([]);return id;}
@@ -1300,11 +1300,14 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
   let orderRejected=0,headwayRejected=0;
   const relaxed=[];
   for(const c of unique)if(!impose(c.u,c.v,ORDER))orderRejected++;
+  // First protect all pairs from visual contact; only then pursue the 2-minute target.
+  // Otherwise a greedy full-headway constraint can squeeze a different pair to ORDER.
+  for(const h of [0.5,1])for(const c of unique)impose(c.u,c.v,h);
   for(const c of unique)if(!impose(c.u,c.v,H)){headwayRejected++;relaxed.push(c);}
-  // Keep every feasible 3-minute constraint, then maximize each remaining gap
+  // Keep every accepted 2-minute constraint, then maximize each remaining gap
   // to whole seconds without sacrificing already accepted constraints.
   for(const c of relaxed){
-    let lo=0,hi=Math.min(179,Math.floor((nodes[c.v].hi-nodes[c.u].lo)*60+EPS));
+    let lo=0,hi=Math.min(Math.ceil(H*60)-1,Math.floor((nodes[c.v].hi-nodes[c.u].lo)*60+EPS));
     while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(impose(c.u,c.v,mid/60))lo=mid;else hi=mid-1;}
   }
   // Greedy nearest feasible target, propagating across all connected trains.
@@ -1316,6 +1319,8 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
   }
   const value=id=>nodes[id].lo;
   const violations=[], seen=new Set();
+  const proximity={targetSeconds:H*60,minSeconds:null,under60:0,under30:0,contacts:0};
+  const proximitySeen=new Set();
   function issue(type,si,i,j,shortfall=0,side=""){
     const key=[type,si,i,j,side].join("/");
     if(seen.has(key))return;seen.add(key);
@@ -1328,9 +1333,21 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
     let previous=null;
     for(const r of records){
       const {i,j,si,from,to,a,b}=r, du=get(b.u)-get(a.u),dv=get(b.v)-get(a.v);
+      if(get===value){
+        for(const [at,side,gap] of [[from,"departure",du],[to,"arrival",dv]]){
+          const key=[i,j,at,side].join("/");
+          if(proximitySeen.has(key))continue;
+          proximitySeen.add(key);
+          const sec=Math.abs(gap)*60;
+          proximity.minSeconds=proximity.minSeconds===null?sec:Math.min(proximity.minSeconds,sec);
+          if(sec<60-EPS*60)proximity.under60++;
+          if(sec<30-EPS*60)proximity.under30++;
+          if(sec<=EPS*60){proximity.contacts++;issue("contact",at,i,j,0,side);}
+        }
+      }
       if(Math.abs(du)<H-EPS)mark("headway",from,i,j,H-Math.abs(du),"departure");
       if(Math.abs(dv)<H-EPS)mark("headway",to,i,j,H-Math.abs(dv),"arrival");
-      if(du*dv< -EPS)mark("stationCrossing",from,i,j,0,`to:${to}`);
+      if((du>EPS&&dv< -EPS)||(du< -EPS&&dv>EPS))mark("stationCrossing",from,i,j,0,`to:${to}`);
       if(previous&&previous.i===i&&previous.j===j&&previous.to===from&&previous.dv*du< -EPS){
         if(stations[from].name==="熱海")mark("atamiOvertake",from,i,j);
         else if(!canChange(infos[i],infos[j],from,previous.dv<0?1:0))mark("invalidOvertake",from,i,j);
@@ -1352,7 +1369,7 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
     out.sort((a,b)=>(a.si-b.si)*inf.sign);
     return out;
   });
-  return {stops,count,shifted,diagnostics:{before,after,violations,orderRejected,headwayRejected,skipped:[...skipped]}};
+  return {stops,count,shifted,diagnostics:{before,after,proximity,violations,orderRejected,headwayRejected,skipped:[...skipped]}};
 }
 // </overtake-correction>
 

@@ -984,13 +984,16 @@ function loadLine(group, key, { keepView = false } = {}) {
   }
 
   // 追い越し補正（描画用の点を別に持たせ、元の停車データは変えない）
-  const corr = computeOvertakeCorrection(trains, ld.stations);
+  const legacyCorr = computeOvertakeCorrection(trains, ld.stations);
+  const corr = group === "shinkansen" ? computeTokaidoConstraints(trains, ld.stations, legacyCorr) : legacyCorr;
+  if (corr.diagnostics && (corr.diagnostics.violations.length || corr.diagnostics.skipped.length)) console.warn("東海道新幹線: 描画制約の不整合", corr.diagnostics);
   trains = trains.map((t, i) => corr.stops[i] ? { ...t, drawStops: corr.stops[i] } : t);
 
   currentLine    = {
     lineName:  ld.lineName,
     stations:  ld.stations,
     trains,
+    correctionDiagnostics: corr.diagnostics ?? null,
     startHour: ld.startHour ?? (group === "shinkansen" ? 6 : 3),
     endHour:   ld.endHour   ?? (group === "shinkansen" ? 24 : 27),
     // 新幹線: 九州区間の状態（"through-only" / "full" / "missing" / "not-collected"）
@@ -1189,6 +1192,167 @@ function computeOvertakeCorrection(trains, stations) {
     return changed ? out : null;
   });
   return { stops: result, count };
+}
+function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
+  const start=stations.findIndex(s=>s.name==="東京"), end=stations.findIndex(s=>s.name==="新大阪");
+  if(start<0||end<=start)return legacy;
+  const H=3, RUN=0.2, EPS=1e-6, ORDER=0.001;
+  const toMin=t=>{if(t==null||t==="")return null;if(typeof t==="number")return Number.isFinite(t)?t:null;const [h,m]=String(t).split(":").map(Number);return Number.isFinite(h)&&Number.isFinite(m)?(h>=30?h-24:h)*60+m:null;};
+  const nodes=[], edges=[], rev=[], infos=[], skipped=new Set();
+  function node(t,lo=t,hi=t){const id=nodes.length;nodes.push({t,lo,hi});edges.push([]);rev.push([]);return id;}
+  function edge(u,v,w){edges[u].push({v,w});rev[v].push({v:u,w});}
+  for(let ti=0;ti<trains.length;ti++){
+    const src=trains[ti].stops||[], points=new Map(), segments=new Map();
+    const known=src.map(s=>({s,a:toMin(s.arr??s.t??s.dep),d:toMin(s.dep??s.t??s.arr)}));
+    const sign=Math.sign((src.at(-1)?.si??0)-(src[0]?.si??0));
+    const valid=!!sign&&known.every((p,i)=>stations[p.s.si]&&p.a!=null&&p.d!=null&&(p.s.si<start||p.s.si>end||p.d>=p.a)&&(!i||Math.sign(p.s.si-src[i-1].si)===sign));
+    infos.push({points,segments,sign,valid});
+    if(!valid){if(src.some(s=>s.si>=start&&s.si<=end))skipped.add(ti);continue;}
+    for(const p of known)if(p.s.si>=start&&p.s.si<=end)points.set(p.s.si,{a:node(p.a),d:node(p.d),dwell:p.d>p.a+EPS,actual:true});
+    for(let i=1;i<known.length;i++){
+      const p=known[i-1],q=known[i],n=Math.abs(q.s.si-p.s.si);
+      if(p.s.gap||q.s.gap)continue;
+      const min=Math.max(start,Math.min(p.s.si,q.s.si)),max=Math.min(end,Math.max(p.s.si,q.s.si));
+      if(min>=max)continue;
+      if(q.a-p.d<n*RUN-EPS){skipped.add(ti);continue;}
+      for(let si=min;si<=max;si++){
+        if(points.has(si))continue;
+        const t=p.d+(q.a-p.d)*(stations[si].km-stations[p.s.si].km)/(stations[q.s.si].km-stations[p.s.si].km);
+        const id=node(t,p.d+Math.abs(si-p.s.si)*RUN,q.a-Math.abs(q.s.si-si)*RUN);
+        points.set(si,{a:id,d:id,dwell:false,actual:false});
+      }
+      for(let si=min;si<max;si++){
+        const from=sign>0?si:si+1,to=sign>0?si+1:si;
+        const u=points.get(from).d,v=points.get(to).a;
+        edge(u,v,RUN);segments.set(si,{u,v});
+      }
+    }
+  }
+  // Transactional interval propagation for difference constraints v >= u+w.
+  function impose(u,v,w,fix=null,value=0){
+    const undo=new Map(),queue=[],queued=new Set();let cursor=0,steps=0;
+    function touch(i){if(!undo.has(i))undo.set(i,[nodes[i].lo,nodes[i].hi]);if(!queued.has(i)){queue.push(i);queued.add(i);}}
+    function lower(i,x){if(x>nodes[i].lo+EPS){touch(i);nodes[i].lo=x;}return nodes[i].lo<=nodes[i].hi+EPS;}
+    function upper(i,x){if(x<nodes[i].hi-EPS){touch(i);nodes[i].hi=x;}return nodes[i].lo<=nodes[i].hi+EPS;}
+    let ok;
+    if(fix!==null)ok=lower(fix,value)&&upper(fix,value);
+    else{
+      if(nodes[v].lo>=nodes[u].hi+w-EPS)return true;
+      if(nodes[v].hi<nodes[u].lo+w-EPS)return false;
+      edge(u,v,w);ok=lower(v,nodes[u].lo+w)&&upper(u,nodes[v].hi-w);
+    }
+    while(ok&&cursor<queue.length){
+      const i=queue[cursor++];queued.delete(i);
+      if(++steps>Math.max(1000,nodes.length*4)){ok=false;break;}
+      for(const e of edges[i])if(!lower(e.v,nodes[i].lo+e.w)){ok=false;break;}
+      if(ok)for(const e of rev[i])if(!upper(e.v,nodes[i].hi-e.w)){ok=false;break;}
+    }
+    if(!ok){for(const [i,[lo,hi]] of undo){nodes[i].lo=lo;nodes[i].hi=hi;}if(fix===null){edges[u].pop();rev[v].pop();}}
+    return ok;
+  }
+  const constraints=[], records=[];
+  function ordered(A,B,si,state){return state?[B.segments.get(si),A.segments.get(si)]:[A.segments.get(si),B.segments.get(si)];}
+  function cost(u,v){
+    const a=nodes[u],b=nodes[v],diff=b.t-a.t;
+    return (b.hi-a.lo<ORDER-EPS?1e6:0)+Math.max(0,-diff)*2+Math.max(0,H-diff)*0.1;
+  }
+  function canChange(A,B,station,old){
+    if(stations[station].name==="熱海")return false;
+    const first=(old?B:A).points.get(station),second=(old?A:B).points.get(station);
+    return !!first?.dwell && (!second?.dwell || (nodes[first.a].t < nodes[second.a].t && nodes[second.d].t < nodes[first.d].t));
+  }
+  for(let i=0;i<infos.length;i++)for(let j=i+1;j<infos.length;j++){
+    const A=infos[i],B=infos[j];if(!A.valid||!B.valid||A.sign!==B.sign)continue;
+    const sign=A.sign, common=[...A.segments.keys()].filter(si=>B.segments.has(si)).sort((a,b)=>(a-b)*sign);
+    if(!common.length)continue;
+    const groups=[];for(const si of common){if(!groups.length||si-groups.at(-1).at(-1)!==sign)groups.push([]);groups.at(-1).push(si);}
+    for(const group of groups){
+      // Far-apart pairs have no possible conflicts; no graph edges needed.
+      const guaranteed=state=>group.every(si=>{const [p,q]=ordered(A,B,si,state);return nodes[q.u].lo>=nodes[p.u].hi+H-EPS&&nodes[q.v].lo>=nodes[p.v].hi+H-EPS;});
+      if(guaranteed(0)||guaranteed(1))continue;
+      const dp=[],prev=[];
+      for(let k=0;k<group.length;k++){
+        const si=group[k],station=sign>0?si:si+1;dp[k]=[Infinity,Infinity];prev[k]=[-1,-1];
+        for(let s=0;s<2;s++){
+          const [p,q]=ordered(A,B,si,s), c=cost(p.u,q.u)+cost(p.v,q.v);
+          if(k===0){dp[k][s]=c;continue;}
+          for(let old=0;old<2;old++){
+            if(old!==s&&!canChange(A,B,station,old))continue;
+            const value=dp[k-1][old]+c+(old!==s?12:0);
+            if(value<dp[k][s]){dp[k][s]=value;prev[k][s]=old;}
+          }
+        }
+      }
+      let s=dp.at(-1)[0]<=dp.at(-1)[1]?0:1;const states=[];
+      for(let k=group.length-1;k>=0;k--){states[k]=s;s=prev[k][s];}
+      for(let k=0;k<group.length;k++){
+        const si=group[k],state=states[k],[p,q]=ordered(A,B,si,state);
+        const from=sign>0?si:si+1,to=sign>0?si+1:si;
+        const ti=state?j:i,tj=state?i:j;
+        constraints.push({u:p.u,v:q.u,si:from,ti,tj,side:"departure"},{u:p.v,v:q.v,si:to,ti,tj,side:"arrival"});
+        records.push({i,j,si,from,to,a:A.segments.get(si),b:B.segments.get(si)});
+      }
+    }
+  }
+  // Fixed facts and order take priority over headway; reject infeasible edges, then audit actual drawing.
+  const unique=[...new Map(constraints.map(c=>[`${c.u}/${c.v}`,c])).values()];
+  unique.sort((a,b)=>Math.abs(nodes[a.v].t-nodes[a.u].t)-Math.abs(nodes[b.v].t-nodes[b.u].t));
+  let orderRejected=0,headwayRejected=0;
+  const relaxed=[];
+  for(const c of unique)if(!impose(c.u,c.v,ORDER))orderRejected++;
+  for(const c of unique)if(!impose(c.u,c.v,H)){headwayRejected++;relaxed.push(c);}
+  // Keep every feasible 3-minute constraint, then maximize each remaining gap
+  // to whole seconds without sacrificing already accepted constraints.
+  for(const c of relaxed){
+    let lo=0,hi=Math.min(179,Math.floor((nodes[c.v].hi-nodes[c.u].lo)*60+EPS));
+    while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(impose(c.u,c.v,mid/60))lo=mid;else hi=mid-1;}
+  }
+  // Greedy nearest feasible target, propagating across all connected trains.
+  const ids=nodes.map((_,i)=>i).sort((a,b)=>(nodes[a].hi-nodes[a].lo)-(nodes[b].hi-nodes[b].lo)||a-b);
+  for(const id of ids){
+    const n=nodes[id];if(n.hi-n.lo<=EPS)continue;
+    const t=Math.min(n.hi,Math.max(n.lo,n.t));
+    if(!impose(0,0,0,id,t))impose(0,0,0,id,n.lo);
+  }
+  const value=id=>nodes[id].lo;
+  const violations=[], seen=new Set();
+  function issue(type,si,i,j,shortfall=0,side=""){
+    const key=[type,si,i,j,side].join("/");
+    if(seen.has(key))return;seen.add(key);
+    const label=t=>`${trains[t].kind??""} ${trains[t].trainNo??t}`.trim();
+    violations.push({type,station:stations[si]?.name,si,trainA:label(i),trainB:label(j),shortfallSeconds:Math.round(shortfall*60),side});
+  }
+  function audit(get){
+    const counts={headway:0,stationCrossing:0,atamiOvertake:0,invalidOvertake:0};
+    const keys=new Set(),mark=(type,si,i,j,delta=0,side="")=>{const key=[type,si,i,j,side].join("/");if(keys.has(key))return;keys.add(key);counts[type]++;if(get===value)issue(type,si,i,j,delta,side);};
+    let previous=null;
+    for(const r of records){
+      const {i,j,si,from,to,a,b}=r, du=get(b.u)-get(a.u),dv=get(b.v)-get(a.v);
+      if(Math.abs(du)<H-EPS)mark("headway",from,i,j,H-Math.abs(du),"departure");
+      if(Math.abs(dv)<H-EPS)mark("headway",to,i,j,H-Math.abs(dv),"arrival");
+      if(du*dv< -EPS)mark("stationCrossing",from,i,j,0,`to:${to}`);
+      if(previous&&previous.i===i&&previous.j===j&&previous.to===from&&previous.dv*du< -EPS){
+        if(stations[from].name==="熱海")mark("atamiOvertake",from,i,j);
+        else if(!canChange(infos[i],infos[j],from,previous.dv<0?1:0))mark("invalidOvertake",from,i,j);
+      }
+      previous={i,j,to,dv};
+    }
+    return counts;
+  }
+  const before=audit(id=>nodes[id].t),after=audit(value);
+  let count=0,shifted=0;
+  const stops=trains.map((tr,ti)=>{
+    const inf=infos[ti],old=legacy.stops?.[ti]||tr.stops||[];
+    if(!inf.valid||!inf.segments.size)return legacy.stops?.[ti]??null;
+    const out=old.filter(s=>!s.pass||s.si<start||s.si>end||!inf.points.has(s.si));
+    for(const [si,p] of inf.points)if(!p.actual){
+      const t=value(p.a);out.push({si,arr:t,dep:t,pass:true});count++;
+      if(Math.abs(t-nodes[p.a].t)>EPS)shifted++;
+    }
+    out.sort((a,b)=>(a.si-b.si)*inf.sign);
+    return out;
+  });
+  return {stops,count,shifted,diagnostics:{before,after,violations,orderRejected,headwayRejected,skipped:[...skipped]}};
 }
 // </overtake-correction>
 

@@ -1250,6 +1250,7 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
     if(!ok){for(const [i,[lo,hi]] of undo){nodes[i].lo=lo;nodes[i].hi=hi;}if(fix===null){edges[u].pop();rev[v].pop();}}
     return ok;
   }
+  const baseBounds=nodes.map(n=>[n.lo,n.hi]);
   const constraints=[], records=[];
   function ordered(A,B,si,state){return state?[B.segments.get(si),A.segments.get(si)]:[A.segments.get(si),B.segments.get(si)];}
   function cost(u,v){
@@ -1317,7 +1318,104 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
     const t=Math.min(n.hi,Math.max(n.lo,n.t));
     if(!impose(0,0,0,id,t))impose(0,0,0,id,n.lo);
   }
-  const value=id=>nodes[id].lo;
+
+  // Keep solved station times as a feasible starting point. Straighten between
+  // timetable / overtaking anchors without degrading any pairwise gap below H.
+  const solved=nodes.map(n=>n.lo), times=solved.slice();
+  const limits=nodes.map(()=>[]), anchors=infos.map(()=>new Set());
+  for(const r of records){
+    for(const [u,v] of [[r.a.u,r.b.u],[r.a.v,r.b.v]]){
+      const delta=solved[v]-solved[u], first=delta>=0?u:v, second=delta>=0?v:u;
+      const gap=Math.min(H,Math.abs(delta));
+      limits[first].push({other:second,upper:true,gap});
+      limits[second].push({other:first,upper:false,gap});
+    }
+  }
+  let previousRecord=null;
+  for(const r of records){
+    if(previousRecord&&previousRecord.i===r.i&&previousRecord.j===r.j&&previousRecord.to===r.from){
+      const p=previousRecord, before=solved[p.b.v]-solved[p.a.v], after=solved[r.b.u]-solved[r.a.u];
+      if((before>EPS&&after< -EPS)||(before< -EPS&&after>EPS)){
+        anchors[r.i].add(r.from);anchors[r.j].add(r.from);
+      }
+    }
+    previousRecord=r;
+  }
+  function bendCount(values){
+    let count=0;
+    for(const inf of infos){
+      const seq=[...inf.points.keys()].sort((a,b)=>(a-b)*inf.sign);
+      for(let k=1;k+1<seq.length;k++){
+        const a=seq[k-1],b=seq[k],c=seq[k+1],p=inf.points.get(b);
+        if(p.actual||!inf.segments.has(Math.min(a,b))||!inf.segments.has(Math.min(b,c)))continue;
+        if(Math.abs(a-b)!==1||Math.abs(b-c)!==1)continue;
+        const t0=values[inf.points.get(a).d],t1=values[inf.points.get(c).a];
+        const lin=t0+(t1-t0)*(stations[b].km-stations[a].km)/(stations[c].km-stations[a].km);
+        if(Math.abs(values[p.a]-lin)>1e-5)count++;
+      }
+    }
+    return count;
+  }
+  const bendsBefore=bendCount(times);
+  let straightened=0;
+  for(let sweep=0;sweep<3;sweep++){
+    let changes=0;
+    for(let ti=0;ti<infos.length;ti++){
+      const inf=infos[ti];
+      if(!inf.valid||!inf.segments.size)continue;
+      const seq=[...inf.points.keys()].sort((a,b)=>(a-b)*inf.sign);
+      const connected=(a,b)=>Math.abs(a-b)===1&&inf.segments.has(Math.min(a,b));
+      const fixed=k=>k===0||k===seq.length-1||inf.points.get(seq[k]).actual||anchors[ti].has(seq[k])||!connected(seq[k-1],seq[k])||!connected(seq[k],seq[k+1]);
+      const keys=seq.map((_,k)=>k).filter(fixed);
+      for(let z=1;z<keys.length;z++){
+        const l=keys[z-1],r=keys[z];if(r-l<2||!connected(seq[l],seq[l+1]))continue;
+        const points=seq.slice(l,r+1).map(si=>inf.points.get(si));
+        const xs=seq.slice(l,r+1).map(si=>stations[si].km), n=points.length;
+        const bounds=points.map(p=>{
+          const id=p.a;let lo=baseBounds[id][0],hi=baseBounds[id][1];
+          for(const e of limits[id]){
+            if(e.upper)hi=Math.min(hi,times[e.other]-e.gap);
+            else lo=Math.max(lo,times[e.other]+e.gap);
+          }
+          return [lo,hi];
+        });
+        // Can all intermediate stations lie on the chord between existing endpoints?
+        function candidate(i,j){
+          const t0=times[points[i].d],t1=times[points[j].a],out=[];
+          let last=t0;
+          for(let k=i+1;k<j;k++){
+            const t=t0+(t1-t0)*(xs[k]-xs[i])/(xs[j]-xs[i]);
+            if(t<bounds[k][0]-EPS||t>bounds[k][1]+EPS||t-last<RUN-EPS)return null;
+            out.push(t);last=t;
+          }
+          return t1-last>=RUN-EPS?out:null;
+        }
+        // Dynamic programming: choose the smallest number of feasible chords
+        // using the solved times as candidate endpoints.
+        const dp=Array(n).fill(Infinity),next=Array(n).fill(-1);dp[n-1]=0;
+        for(let i=n-2;i>=0;i--)for(let j=n-1;j>i;j--){
+          if(dp[j]+1>=dp[i])continue;
+          if(candidate(i,j)!==null){dp[i]=dp[j]+1;next[i]=j;}
+        }
+        if(next[0]<0)continue;
+        const proposal=new Map();
+        for(let i=0;i<n-1;){const j=next[i];if(j<=i)break;const vals=candidate(i,j);for(let k=i+1;k<j;k++)proposal.set(points[k].a,vals[k-i-1]);i=j;}
+        function localBends(get){
+          let b=0;
+          for(let k=1;k<n-1;k++){
+            const t=get(points[k-1].d)+(get(points[k+1].a)-get(points[k-1].d))*(xs[k]-xs[k-1])/(xs[k+1]-xs[k-1]);
+            if(Math.abs(get(points[k].a)-t)>1e-5)b++;
+          }
+          return b;
+        }
+        if(localBends(id=>proposal.get(id)??times[id])>=localBends(id=>times[id]))continue;
+        for(const [id,t] of proposal)if(Math.abs(times[id]-t)>EPS){times[id]=t;changes++;}
+      }
+    }
+    straightened+=changes;if(!changes)break;
+  }
+  const straightening={bendsBefore,bendsAfter:bendCount(times),adjustments:straightened,anchorCount:anchors.reduce((n,s)=>n+s.size,0)};
+  const value=id=>times[id];
   const violations=[], seen=new Set();
   const proximity={targetSeconds:H*60,minSeconds:null,under60:0,under30:0,contacts:0};
   const proximitySeen=new Set();
@@ -1369,7 +1467,7 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
     out.sort((a,b)=>(a.si-b.si)*inf.sign);
     return out;
   });
-  return {stops,count,shifted,diagnostics:{before,after,proximity,violations,orderRejected,headwayRejected,skipped:[...skipped]}};
+  return {stops,count,shifted,diagnostics:{before,after,proximity,straightening,violations,orderRejected,headwayRejected,skipped:[...skipped]}};
 }
 // </overtake-correction>
 

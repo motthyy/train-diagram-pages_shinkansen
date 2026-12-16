@@ -1359,6 +1359,15 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
     }
     return count;
   }
+  // Recompute limits against the latest positions of neighboring trains.
+  function passBounds({a:id}){
+    let [lo,hi]=baseBounds[id];
+    for(const e of limits[id]){
+      if(e.upper)hi=Math.min(hi,times[e.other]-e.gap);
+      else lo=Math.max(lo,times[e.other]+e.gap);
+    }
+    return [lo,hi];
+  }
   const bendsBefore=bendCount(times);
   let straightened=0;
   for(let sweep=0;sweep<3;sweep++){
@@ -1374,14 +1383,7 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
         const l=keys[z-1],r=keys[z];if(r-l<2||!connected(seq[l],seq[l+1]))continue;
         const points=seq.slice(l,r+1).map(si=>inf.points.get(si));
         const xs=seq.slice(l,r+1).map(si=>stations[si].km), n=points.length;
-        const bounds=points.map(p=>{
-          const id=p.a;let lo=baseBounds[id][0],hi=baseBounds[id][1];
-          for(const e of limits[id]){
-            if(e.upper)hi=Math.min(hi,times[e.other]-e.gap);
-            else lo=Math.max(lo,times[e.other]+e.gap);
-          }
-          return [lo,hi];
-        });
+        const bounds=points.map(passBounds);
         // Can all intermediate stations lie on the chord between existing endpoints?
         function candidate(i,j){
           const t0=times[points[i].d],t1=times[points[j].a],out=[];
@@ -1417,7 +1419,82 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
     }
     straightened+=changes;if(!changes)break;
   }
-  const straightening={bendsBefore,bendsAfter:bendCount(times),adjustments:straightened,anchorCount:anchors.reduce((n,s)=>n+s.size,0)};
+  const bendsBeforeRefit=bendCount(times);
+  // Refit a continuous run between scheduled stops. Only estimated pass times
+  // may move. Both sides of each overtake stay inside their solved gap limits.
+  for(let sweep=0;sweep<5;sweep++){
+    let changed=0;
+    for(const [ti,inf] of infos.entries()){
+      if(!inf.valid||!inf.segments.size)continue;
+      const seq=[...inf.points.keys()].sort((a,b)=>(a-b)*inf.sign);
+      const pts=seq.map(si=>inf.points.get(si)), x=seq.map(si=>stations[si].km);
+      const linked=k=>Math.abs(seq[k]-seq[k-1])===1&&inf.segments.has(Math.min(seq[k-1],seq[k]));
+      const pass=k=>k>0&&k+1<seq.length&&!pts[k].actual&&linked(k)&&linked(k+1);
+      const at=k=>times[pts[k].a], depart=k=>times[pts[k].d];
+      const bound=pts.map(passBounds);
+      const chord=(i,j,k)=>depart(i)+(at(j)-depart(i))*(x[k]-x[i])/(x[j]-x[i]);
+      const bend=k=>pass(k)&&Math.abs(at(k)-chord(k-1,k+1,k))>1e-5;
+      // A pair of straight lines meeting at h is determined by one unknown:
+      // its time there. Intersect the allowed intervals from every station.
+      function fit(i,j,h){
+        let lo=-Infinity,hi=Infinity;
+        const a=depart(i),b=at(j);
+        if(!(b>a))return null;
+        for(let k=i+1;k<j;k++){
+          const left=k<=h,t=left?a:b,end=left?i:j;
+          const f=(x[k]-x[end])/(x[h]-x[end]);
+          if(!(f>0))return null;
+          lo=Math.max(lo,t+(bound[k][0]-t)/f);
+          hi=Math.min(hi,t+(bound[k][1]-t)/f);
+          if(lo>hi+EPS)return null;
+        }
+        for(let k=i+1;k<=j;k++){
+          const dx=x[k]-x[k-1];
+          if(k<=h)lo=Math.max(lo,a+RUN*(x[h]-x[i])/dx);
+          else hi=Math.min(hi,b-RUN*(x[j]-x[h])/dx);
+        }
+        if(lo>hi+EPS)return null;
+        const ideal=chord(i,j,h), t=Math.max(lo,Math.min(ideal,hi));
+        const err=Math.abs(t-ideal);
+        return {h,t,err};
+      }
+      for(let i=0;i+2<seq.length;i++){
+        if((pass(i)&&!bend(i))||!pass(i+1))continue;
+        let end=i+2;
+        while(pass(end))end++;
+        for(let j=end;j>=i+2;j--){
+          if(pass(j)&&!bend(j))continue;
+          let count=0,dev=0;
+          for(let k=i+1;k<j;k++){
+            if(bend(k))count++;
+            dev=Math.max(dev,Math.abs(at(k)-chord(i,j,k)));
+          }
+          if(!count)continue;
+          let best=null,score=Infinity;
+          for(let h=i+1;h<j;h++){
+            const p=fit(i,j,h);
+            if(!p)continue;
+            const straight=p.err<EPS, extra=straight||anchors[ti].has(seq[h])?0:1;
+            if((extra&&!bend(h))||(!straight&&count===1&&p.err>=dev-EPS))continue;
+            // Prefer a straight line, then a bend at an overtake, then an
+            // existing bend. Never introduce a bend at another ordinary stop.
+            const cost=straight?0:1+extra+p.err/(1+p.err);
+            if(cost<score){best=p;score=cost;}
+          }
+          if(!best)continue;
+          const {h,t}=best;
+          for(let k=i+1;k<j;k++){
+            const e=k<=h?i:j,base=e===i?depart(i):at(j);
+            times[pts[k].a]=base+(t-base)*(x[k]-x[e])/(x[h]-x[e]);
+          }
+          changed+=j-i-1;break;
+        }
+      }
+    }
+    straightened+=changed;
+    if(!changed)break;
+  }
+  const straightening={bendsBefore,bendsBeforeRefit,bendsAfter:bendCount(times),adjustments:straightened,anchorCount:anchors.reduce((n,s)=>n+s.size,0)};
   const value=id=>times[id];
   const violations=[], seen=new Set();
   const proximity={targetSeconds:H*60,minSeconds:null,under60:0,under30:0,contacts:0};

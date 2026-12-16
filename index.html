@@ -1040,7 +1040,7 @@ function loadLine(group, key, { keepView = false } = {}) {
 // ------------------------------------------------------------
 // 時刻表には「止まる駅」の時刻しかないため、止まる駅どうしを直線で結ぶと、
 // 追い越し（待避中の列車を通過列車が抜く）の交点が駅からずれて描かれる。
-// そこで、列車 B が停車駅 p→q を走る間に、同じ向きの列車 A が途中駅 S で停車中で、
+// そこで、列車 B が停車駅 p→q を走る間に、同じ向きの列車 A が途中駅 S で2分以上停車し、
 //   ・p では A が先（A が p を出た／通った時刻 < B が p を出た時刻）
 //   ・q では B が先（B が q に着いた時刻 < A が q に着いた／通った時刻）
 // なら「B は S で A を追い越した」と判断し、B の線に S の通過点（補正点）を加えて、
@@ -1048,6 +1048,8 @@ function loadLine(group, key, { keepView = false } = {}) {
 // 候補駅が複数あるときは、線の曲がりがいちばん小さい駅（同じなら A の停車時間が長い駅）を選ぶ。
 // 元の stops は変えず、描画用の配列を返す（通過点は pass: true、時刻は分の数値）。
 // ============================================================
+// 待避する先行列車の停車時分。列車間隔の目標値とは独立に判定する。
+const MIN_OVERTAKE_DWELL_MIN = 2;
 function computeOvertakeCorrection(trains, stations) {
   const toMin = (t) => {
     if (t == null || t === "") return null;
@@ -1098,13 +1100,13 @@ function computeOvertakeCorrection(trains, stations) {
     return null;
   }
 
-  // 駅ごとに「そこで停車している列車」の一覧（停車時間 > 0 のもの）
+  // 駅ごとに待避可能な列車を列挙
   const dwellAt = new Map();
   info.forEach((inf, ti) => {
     if (inf.sign === 0) return;
     inf.pts.forEach((pt, k) => {
       if (k === 0 || k === inf.pts.length - 1) return; // 始発・終着は追い越しの対象外
-      if (pt.d - pt.a <= 0) return;
+      if (pt.d - pt.a < MIN_OVERTAKE_DWELL_MIN) return;
       if (!dwellAt.has(pt.si)) dwellAt.set(pt.si, []);
       dwellAt.get(pt.si).push({ ti, a: pt.a, d: pt.d });
     });
@@ -1260,7 +1262,8 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
   function canChange(A,B,station,old){
     if(stations[station].name==="熱海")return false;
     const first=(old?B:A).points.get(station),second=(old?A:B).points.get(station);
-    return !!first?.dwell && (!second?.dwell || (nodes[first.a].t < nodes[second.a].t && nodes[second.d].t < nodes[first.d].t));
+    if (!first?.dwell || nodes[first.d].t - nodes[first.a].t < MIN_OVERTAKE_DWELL_MIN) return false;
+    return (!second?.dwell || (nodes[first.a].t < nodes[second.a].t && nodes[second.d].t < nodes[first.d].t));
   }
   for(let i=0;i<infos.length;i++)for(let j=i+1;j<infos.length;j++){
     const A=infos[i],B=infos[j];if(!A.valid||!B.valid||A.sign!==B.sign)continue;

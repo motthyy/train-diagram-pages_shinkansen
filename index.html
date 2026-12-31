@@ -1431,7 +1431,8 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
       const linked=k=>Math.abs(seq[k]-seq[k-1])===1&&inf.segments.has(Math.min(seq[k-1],seq[k]));
       const pass=k=>k>0&&k+1<seq.length&&!pts[k].actual&&linked(k)&&linked(k+1);
       const at=k=>times[pts[k].a], depart=k=>times[pts[k].d];
-      const bound=pts.map(passBounds);
+      // Overtaking pass times are fixed at the gap-corrected solution.
+      const bound=pts.map((p,k)=>anchors[ti].has(seq[k])?[times[p.a],times[p.a]]:passBounds(p));
       const chord=(i,j,k)=>depart(i)+(at(j)-depart(i))*(x[k]-x[i])/(x[j]-x[i]);
       const bend=k=>pass(k)&&Math.abs(at(k)-chord(k-1,k+1,k))>1e-5;
       // A pair of straight lines meeting at h is determined by one unknown:
@@ -1494,7 +1495,12 @@ function computeTokaidoConstraints(trains, stations, legacy = {stops:[]}) {
     straightened+=changed;
     if(!changed)break;
   }
-  const straightening={bendsBefore,bendsBeforeRefit,bendsAfter:bendCount(times),adjustments:straightened,anchorCount:anchors.reduce((n,s)=>n+s.size,0)};
+  let anchorMoved=0;
+  for(const [ti,stationsAt] of anchors.entries())for(const si of stationsAt){
+    const p=infos[ti].points.get(si);
+    if(p&&!p.actual&&Math.abs(times[p.a]-solved[p.a])>EPS)anchorMoved++;
+  }
+  const straightening={bendsBefore,bendsBeforeRefit,bendsAfter:bendCount(times),adjustments:straightened,anchorCount:anchors.reduce((n,s)=>n+s.size,0),anchorMoved};
   const value=id=>times[id];
   const violations=[], seen=new Set();
   const proximity={targetSeconds:H*60,minSeconds:null,under60:0,under30:0,contacts:0};
